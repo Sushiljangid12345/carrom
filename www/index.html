@@ -1,0 +1,639 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Carrom</title>
+<style>
+:root{--bg:#1c1814;--panel:#2b241d;--line:#4a3d2f;--ink:#f4ead9;--mut:#b7a68e;--gold:#e3a53b}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.4 Georgia,'Times New Roman',serif;display:flex;justify-content:center;padding:10px}
+#app{width:100%;max-width:640px;display:flex;flex-direction:column;gap:10px}
+#top{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.card{background:var(--panel);border:2px solid var(--line);border-radius:10px;padding:8px 12px;transition:border-color .2s,box-shadow .2s}
+.card.on{border-color:var(--gold);box-shadow:0 0 0 2px rgba(227,165,59,.25)}
+.card b{font-size:17px}
+.card small{display:block;color:var(--mut)}
+.dot{display:inline-block;width:12px;height:12px;border-radius:50%;margin-right:6px;vertical-align:-1px;border:1px solid #000}
+#cv{width:min(100%,calc(100vh - 250px));min-width:280px;aspect-ratio:1;align-self:center;border-radius:14px;touch-action:none;cursor:crosshair;box-shadow:0 8px 30px rgba(0,0,0,.6)}
+#panel{background:var(--panel);border:2px solid var(--line);border-radius:10px;padding:10px 12px;display:flex;flex-direction:column;gap:8px}
+.row{display:flex;align-items:center;gap:10px}
+.row label{min-width:70px;color:var(--mut)}
+input[type=range]{flex:1;accent-color:var(--gold);height:28px}
+#bar{flex:1;height:14px;background:#120f0c;border-radius:7px;overflow:hidden;border:1px solid var(--line)}
+#fill{height:100%;width:0;background:linear-gradient(90deg,#6fbf4a,#e3c13b,#d6422f)}
+#msg{min-height:42px;color:var(--ink)}
+#msg.foul{color:#ff8a70}
+button{font:inherit;background:var(--gold);color:#241a0c;border:0;border-radius:8px;padding:9px 16px;font-weight:bold;cursor:pointer}
+button:active{transform:translateY(1px)}
+.help{color:var(--mut);font-size:13px}
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="top">
+    <div class="card" id="c0"><b><span class="dot" style="background:#f5ecd6"></span>White · You</b><small id="s0"></small></div>
+    <div class="card" id="c1"><b><span class="dot" style="background:#26211d"></span>Black · Computer</b><small id="s1"></small></div>
+  </div>
+  <canvas id="cv"></canvas>
+  <div id="panel">
+    <div class="row"><label>Striker</label><input type="range" id="slider" min="0" max="100" value="50"></div>
+    <div class="row"><label>Power</label><div id="bar"><div id="fill"></div></div></div>
+    <div id="msg"></div>
+    <div class="row" style="justify-content:space-between">
+      <span class="help">Aapki baari: striker ko baseline par slide karo, phir peeche kheench kar chhodo.</span>
+      <span style="display:flex;gap:8px"><button id="mute">Sound: On</button><button id="reset">New game</button></span>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+'use strict';
+/* ---------- constants ---------- */
+const S = 640, L = 40, T = 40, R = 600, B = 600, CX = 320, CY = 320;
+const COIN_R = 14, STR_R = 17, POCKET_R = 24;
+const BASE_Y = [508, 132], BX0 = 135, BX1 = 505;
+const MAXPULL = 130, MAXSPEED = 1700;
+const E_COIN = 0.93, E_WALL = 0.82, FRIC = 90, DAMP = 1.5, STOP = 5, SUB = 10;
+const COL = ['w', 'b'], NAME = ['White', 'Black'];
+
+/* ---------- DOM ---------- */
+const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+const slider = document.getElementById('slider'), fill = document.getElementById('fill');
+const msgEl = document.getElementById('msg');
+const dpr = Math.min(window.devicePixelRatio || 1, 2);
+cv.width = cv.height = S * dpr;
+
+/* ---------- game state ---------- */
+let pieces, striker, queen;
+let turn, phase, pend, queenOwner, winner, foul, shotPots, shotTime;
+let aim = null, sliding = false, aiToken = 0, aiBusy = false;
+
+function mk(type, x, y) {
+  const r = type === 's' ? STR_R : COIN_R;
+  return { type, x, y, vx: 0, vy: 0, r, m: type === 's' ? 2.4 : 1, alive: true };
+}
+
+function newGame() {
+  pieces = [];
+  queen = mk('q', CX, CY); pieces.push(queen);
+  for (let i = 0; i < 6; i++) {
+    const a = Math.PI / 6 + i * Math.PI / 3;
+    pieces.push(mk(COL[i % 2], CX + Math.cos(a) * 29, CY + Math.sin(a) * 29));
+  }
+  for (let j = 0; j < 12; j++) {
+    const a = j * Math.PI / 6;
+    pieces.push(mk(COL[j % 2], CX + Math.cos(a) * 58.5, CY + Math.sin(a) * 58.5));
+  }
+  striker = mk('s', CX, BASE_Y[0]); pieces.push(striker);
+  turn = 0; pend = false; queenOwner = -1; winner = -1; foul = false; shotPots = [];
+  aim = null; sliding = false;
+  aiToken++; aiBusy = false; fill.style.width = '0';
+  startTurn(['Your turn (White). Slide the striker, then pull back to aim.']);
+}
+
+/* ---------- helpers ---------- */
+const alive = () => pieces.filter(p => p.alive);
+const left = c => pieces.filter(p => p.type === c && p.alive).length;
+const score = p => pieces.filter(x => x.type === COL[p] && !x.alive).length + (queenOwner === p ? 3 : 0);
+
+function overlapsCoin(x, y, r, ignore) {
+  return pieces.some(c => c.alive && c !== ignore && Math.hypot(c.x - x, c.y - y) < r + c.r + 1);
+}
+function strikerValid() { return !overlapsCoin(striker.x, striker.y, STR_R, striker); }
+
+function putCenter(p) {
+  p.vx = p.vy = 0;
+  const tryAt = (x, y) => !overlapsCoin(x, y, p.r, p);
+  let ok = tryAt(CX, CY);
+  if (ok) { p.x = CX; p.y = CY; }
+  for (let rad = 8; !ok && rad < 240; rad += 8) {
+    for (let a = 0; a < 360; a += 15) {
+      const x = CX + Math.cos(a * Math.PI / 180) * rad, y = CY + Math.sin(a * Math.PI / 180) * rad;
+      if (tryAt(x, y)) { p.x = x; p.y = y; ok = true; break; }
+    }
+  }
+  p.alive = true;
+}
+
+function startTurn(msgs, isFoul) {
+  striker.alive = true; striker.vx = striker.vy = 0;
+  striker.y = BASE_Y[turn]; striker.x = CX;
+  for (let d = 0; !strikerValid() && d <= 185; d += 4) {
+    let found = false;
+    for (const sgn of [1, -1]) {
+      striker.x = CX + sgn * d;
+      if (strikerValid()) { found = true; break; }
+    }
+    if (found) break;
+  }
+  slider.value = (striker.x - BX0) / (BX1 - BX0) * 100;
+  phase = 'ready'; shotPots = []; foul = false;
+  if (pend) msgs.push(turn === 0 ? 'Cover the queen — pot one of your coins.' : 'Computer must cover the queen.');
+  setMsg(msgs.join(' '), isFoul);
+  updateUI();
+}
+
+function setMsg(t, bad) { msgEl.textContent = t; msgEl.className = bad ? 'foul' : ''; }
+
+function updateUI() {
+  for (let p = 0; p < 2; p++) {
+    document.getElementById('s' + p).textContent =
+      `Score ${score(p)} · ${left(COL[p])} left` + (queenOwner === p ? ' · queen' : pend && turn === p ? ' · queen pending' : '');
+    document.getElementById('c' + p).classList.toggle('on', phase !== 'over' && turn === p);
+  }
+  slider.disabled = phase !== 'ready' || turn === 1;
+}
+
+/* ---------- physics ---------- */
+function step(h) {
+  const list = alive();
+  for (const p of list) {
+    p.x += p.vx * h; p.y += p.vy * h;
+    const sp = Math.hypot(p.vx, p.vy);
+    if (sp > 0) {
+      const ns = sp * Math.exp(-DAMP * h) - FRIC * h;
+      if (ns < STOP) { p.vx = p.vy = 0; }
+      else { const k = ns / sp; p.vx *= k; p.vy *= k; }
+    }
+    // pockets
+    for (const [px, py] of [[L, T], [R, T], [L, B], [R, B]]) {
+      if (Math.hypot(p.x - px, p.y - py) < POCKET_R) { pocket(p); break; }
+    }
+    if (!p.alive) continue;
+    // cushions
+    if (p.x < L + p.r) { p.x = L + p.r; if (p.vx < -40) sfx.wall(-p.vx); p.vx = Math.abs(p.vx) * E_WALL; }
+    if (p.x > R - p.r) { p.x = R - p.r; if (p.vx > 40) sfx.wall(p.vx); p.vx = -Math.abs(p.vx) * E_WALL; }
+    if (p.y < T + p.r) { p.y = T + p.r; if (p.vy < -40) sfx.wall(-p.vy); p.vy = Math.abs(p.vy) * E_WALL; }
+    if (p.y > B - p.r) { p.y = B - p.r; if (p.vy > 40) sfx.wall(p.vy); p.vy = -Math.abs(p.vy) * E_WALL; }
+  }
+  // circle-circle collisions
+  const a = alive();
+  for (let i = 0; i < a.length; i++) {
+    for (let j = i + 1; j < a.length; j++) {
+      const p = a[i], q = a[j];
+      let dx = q.x - p.x, dy = q.y - p.y;
+      const rs = p.r + q.r;
+      const d2 = dx * dx + dy * dy;
+      if (d2 >= rs * rs) continue;
+      let d = Math.sqrt(d2);
+      if (d < 1e-6) { dx = 1; dy = 0; d = 1e-6; }
+      const nx = dx / d, ny = dy / d;
+      const im1 = 1 / p.m, im2 = 1 / q.m, sum = im1 + im2;
+      const ov = rs - d;
+      p.x -= nx * ov * im1 / sum; p.y -= ny * ov * im1 / sum;
+      q.x += nx * ov * im2 / sum; q.y += ny * ov * im2 / sum;
+      const vn = (p.vx - q.vx) * nx + (p.vy - q.vy) * ny;
+      if (vn > 0) {
+        const jn = (1 + E_COIN) * vn / sum;
+        p.vx -= jn * im1 * nx; p.vy -= jn * im1 * ny;
+        q.vx += jn * im2 * nx; q.vy += jn * im2 * ny;
+        if (vn > 15) sfx.hit(vn);
+      }
+    }
+  }
+}
+
+function pocket(p) {
+  p.alive = false; p.vx = p.vy = 0;
+  sfx.pocket();
+  shotPots.push(p);
+  if (p.type === 's') foul = true;
+}
+
+const allStopped = () => alive().every(p => p.vx === 0 && p.vy === 0);
+
+/* ---------- rules ---------- */
+function resolve() {
+  const p = turn, own = COL[p], opp = COL[1 - p];
+  const pots = shotPots.filter(x => x.type !== 's');
+  const ownP = pots.filter(x => x.type === own);
+  const oppP = pots.filter(x => x.type === opp);
+  const qP = pots.find(x => x.type === 'q');
+  const m = []; let again = false;
+
+  if (oppP.length) m.push(`${oppP.length} ${NAME[1 - p]} coin${oppP.length > 1 ? 's' : ''} pocketed (counts for ${NAME[1 - p]}).`);
+
+  if (foul) {
+    m.unshift('FOUL! Striker pocketed.');
+    ownP.forEach(putCenter);
+    if (ownP.length) m.push('Your pocketed coin returned to the centre.');
+    if (qP) { putCenter(qP); m.push('Queen returned.'); }
+    if (pend) { putCenter(queen); pend = false; m.push('Queen returned (not covered).'); }
+    const prev = pieces.find(c => c.type === own && !c.alive);
+    if (prev) { putCenter(prev); m.push('Penalty: one of your pocketed coins returned.'); }
+    else m.push('No coin to return as penalty.');
+  } else if (pend) {
+    pend = false;
+    if (ownP.length) { queenOwner = p; again = true; m.push('Queen covered! +3 points. Shoot again.'); }
+    else { putCenter(queen); m.push('Queen not covered — returned to the centre.'); }
+  } else if (qP) {
+    if (ownP.length) { queenOwner = p; again = true; m.push('Queen pocketed and covered! +3 points. Shoot again.'); }
+    else { pend = true; again = true; m.push('Queen pocketed!'); }
+  } else if (ownP.length) {
+    again = true; m.push('Nice pot! Shoot again.');
+  } else if (!oppP.length) m.push('No pot.');
+
+  // win check (shooter first)
+  for (const q of [p, 1 - p]) {
+    const c = COL[q];
+    if (left(c) === 0) {
+      if (queen.alive || pend) {
+        const r = pieces.find(x => x.type === c && !x.alive);
+        putCenter(r); m.push(`${NAME[q]} must cover the queen first — last coin returned.`);
+      } else { winner = q; break; }
+    }
+  }
+
+  if (winner >= 0) {
+    phase = 'over';
+    if (winner === 0) sfx.win(); else sfx.lose();
+    setMsg(`${NAME[winner]} wins ${score(winner)} to ${score(1 - winner)}! Press New game to play again.`);
+    updateUI();
+    return;
+  }
+  if (foul) sfx.foul(); else if (again) sfx.good();
+  if (!again) turn = 1 - turn;
+  if (again && !foul) m.push('');
+  else m.push(turn === 0 ? 'Your turn (White).' : 'Computer (Black) to shoot.');
+  startTurn(m.filter(Boolean), foul);
+}
+
+/* ---------- input ---------- */
+function pos(e) {
+  const r = cv.getBoundingClientRect();
+  return { x: (e.clientX - r.left) * S / r.width, y: (e.clientY - r.top) * S / r.height };
+}
+function moveStriker(x) {
+  striker.x = Math.max(BX0, Math.min(BX1, x));
+  slider.value = (striker.x - BX0) / (BX1 - BX0) * 100;
+}
+function pull() {
+  if (!aim) return { dx: 0, dy: 0, len: 0, pw: 0 };
+  let dx = striker.x - aim.x, dy = striker.y - aim.y;
+  let len = Math.hypot(dx, dy);
+  if (len > MAXPULL) { dx *= MAXPULL / len; dy *= MAXPULL / len; len = MAXPULL; }
+  return { dx, dy, len, pw: len / MAXPULL };
+}
+
+cv.addEventListener('pointerdown', e => {
+  audio();
+  if (phase !== 'ready' || turn === 1) return;
+  const p = pos(e);
+  cv.setPointerCapture(e.pointerId);
+  if (Math.hypot(p.x - striker.x, p.y - striker.y) < STR_R + 18) aim = p;
+  else if (Math.abs(p.y - striker.y) < 32) { sliding = true; moveStriker(p.x); }
+});
+cv.addEventListener('pointermove', e => {
+  if (phase !== 'ready' || turn === 1) return;
+  const p = pos(e);
+  if (aim) { aim = p; fill.style.width = pull().pw * 100 + '%'; }
+  else if (sliding) moveStriker(p.x);
+});
+function endPointer() {
+  if (turn === 1) return;
+  if (aim && phase === 'ready') {
+    const { dx, dy, len, pw } = pull();
+    aim = null; fill.style.width = '0';
+    if (len < 12) setMsg('Pull back further to shoot.');
+    else if (!strikerValid()) setMsg('Striker overlaps a coin — slide it to a clear spot.', true);
+    else launch(dx, dy, len, pw);
+  }
+  aim = aim && phase === 'ready' ? aim : null;
+  sliding = false;
+}
+cv.addEventListener('pointerup', endPointer);
+cv.addEventListener('pointercancel', () => { aim = null; sliding = false; fill.style.width = '0'; });
+slider.addEventListener('input', () => { audio(); if (phase === 'ready' && turn === 0) moveStriker(BX0 + slider.value / 100 * (BX1 - BX0)); });
+document.getElementById('reset').addEventListener('click', () => { audio(); newGame(); });
+document.getElementById('mute').addEventListener('click', e => {
+  audio(); muted = !muted; e.target.textContent = 'Sound: ' + (muted ? 'Off' : 'On');
+});
+
+/* ---------- rendering ---------- */
+const board = document.createElement('canvas');
+board.width = board.height = S * dpr;
+
+function grain(g, x, y, w, h, base, n) {
+  g.save(); g.beginPath(); g.rect(x, y, w, h); g.clip();
+  for (let i = 0; i < n; i++) {
+    const yy = y + Math.random() * h, amp = 1 + Math.random() * 3, f = 0.004 + Math.random() * 0.012, ph = Math.random() * 9;
+    g.strokeStyle = `rgba(${base},${0.03 + Math.random() * 0.09})`;
+    g.lineWidth = 0.5 + Math.random() * 1.6;
+    g.beginPath();
+    for (let xx = x; xx <= x + w; xx += 8) {
+      const v = yy + Math.sin(xx * f + ph) * amp;
+      xx === x ? g.moveTo(xx, v) : g.lineTo(xx, v);
+    }
+    g.stroke();
+  }
+  g.restore();
+}
+
+function buildBoard() {
+  const g = board.getContext('2d');
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  // frame
+  let gr = g.createLinearGradient(0, 0, S, S);
+  gr.addColorStop(0, '#6b3f1d'); gr.addColorStop(.5, '#7d4a24'); gr.addColorStop(1, '#5a3216');
+  g.fillStyle = gr; g.beginPath(); g.roundRect(0, 0, S, S, 22); g.fill();
+  grain(g, 0, 0, S, S, '30,15,5', 160);
+  g.strokeStyle = 'rgba(255,220,170,.25)'; g.lineWidth = 2;
+  g.beginPath(); g.roundRect(3, 3, S - 6, S - 6, 20); g.stroke();
+  // play surface
+  gr = g.createRadialGradient(CX, CY, 40, CX, CY, 420);
+  gr.addColorStop(0, '#f0cf96'); gr.addColorStop(1, '#d9b072');
+  g.fillStyle = gr; g.fillRect(L, T, R - L, B - T);
+  grain(g, L, T, R - L, B - T, '120,70,25', 230);
+  // inner cushion bevel
+  g.lineWidth = 6; g.strokeStyle = '#3d2310'; g.strokeRect(L - 3, T - 3, R - L + 6, B - T + 6);
+  g.lineWidth = 1.5; g.strokeStyle = 'rgba(255,230,190,.35)'; g.strokeRect(L - 6.5, T - 6.5, R - L + 13, B - T + 13);
+  // inner shading
+  const sh = g.createLinearGradient(0, T, 0, T + 24); sh.addColorStop(0, 'rgba(0,0,0,.25)'); sh.addColorStop(1, 'rgba(0,0,0,0)');
+  g.fillStyle = sh; g.fillRect(L, T, R - L, 24);
+  const ink = 'rgba(110,30,20,.85)';
+  g.strokeStyle = ink; g.fillStyle = ink;
+  // baselines (all four sides)
+  for (let k = 0; k < 4; k++) {
+    g.save(); g.translate(CX, CY); g.rotate(k * Math.PI / 2); g.translate(0, 188);
+    g.lineWidth = 1.6;
+    g.beginPath(); g.moveTo(BX0 - CX, -18); g.lineTo(BX1 - CX, -18); g.moveTo(BX0 - CX, 18); g.lineTo(BX1 - CX, 18); g.stroke();
+    for (const x of [BX0 - CX, BX1 - CX]) {
+      g.beginPath(); g.arc(x, 0, 18, 0, 7); g.stroke();
+      g.fillStyle = 'rgba(160,40,30,.8)'; g.beginPath(); g.arc(x, 0, 12, 0, 7); g.fill();
+    }
+    g.restore();
+  }
+  // corner arrows
+  for (let k = 0; k < 4; k++) {
+    g.save(); g.translate(CX, CY); g.rotate(k * Math.PI / 2 + Math.PI / 4); g.translate(0, -1);
+    const d0 = 240, d1 = 150;
+    g.lineWidth = 2; g.beginPath(); g.moveTo(d0 - 34, 0); g.lineTo(d1, 0); g.stroke();
+    g.beginPath(); g.moveTo(d1, 0); g.lineTo(d1 + 14, -9); g.lineTo(d1 + 14, 9); g.closePath(); g.fill();
+    g.beginPath(); g.arc(d0 - 34, 0, 8, 0, 7); g.stroke();
+    g.beginPath(); g.arc(d0 - 34, 0, 3, 0, 7); g.fill();
+    g.restore();
+  }
+  // centre design
+  g.lineWidth = 2; g.strokeStyle = ink;
+  g.beginPath(); g.arc(CX, CY, 80, 0, 7); g.stroke();
+  g.lineWidth = 1; g.beginPath(); g.arc(CX, CY, 74, 0, 7); g.stroke();
+  g.beginPath(); g.arc(CX, CY, 20, 0, 7); g.stroke();
+  for (let i = 0; i < 8; i++) {
+    g.save(); g.translate(CX, CY); g.rotate(i * Math.PI / 4);
+    g.lineWidth = 1.3; g.fillStyle = i % 2 ? 'rgba(160,40,30,.35)' : 'rgba(40,90,50,.3)';
+    g.beginPath(); g.ellipse(0, -47, 9, 24, 0, 0, 7); g.fill(); g.stroke();
+    g.beginPath(); g.moveTo(0, -24); g.lineTo(0, -72); g.stroke();
+    g.restore();
+  }
+  g.fillStyle = 'rgba(160,40,30,.7)'; g.beginPath(); g.arc(CX, CY, 9, 0, 7); g.fill();
+  // pockets
+  for (const [px, py] of [[L, T], [R, T], [L, B], [R, B]]) {
+    const ix = px === L ? 1 : -1, iy = py === T ? 1 : -1;
+    const cx = px + ix * 2, cy = py + iy * 2;
+    const pg = g.createRadialGradient(cx, cy, 2, cx, cy, 28);
+    pg.addColorStop(0, '#000'); pg.addColorStop(.8, '#0b0603'); pg.addColorStop(1, '#2a180a');
+    g.fillStyle = pg; g.beginPath(); g.arc(cx, cy, 28, 0, 7); g.fill();
+    g.strokeStyle = '#3d2310'; g.lineWidth = 3; g.stroke();
+  }
+}
+
+function drawPiece(p) {
+  const { x, y, r } = p;
+  let c0, c1, ring;
+  if (p.type === 'w') { c0 = '#fffdf4'; c1 = '#d8cdb0'; ring = '#a79a78'; }
+  else if (p.type === 'b') { c0 = '#5a524b'; c1 = '#0f0c0a'; ring = '#000'; }
+  else if (p.type === 'q') { c0 = '#ff7a66'; c1 = '#a3170e'; ring = '#5b0a05'; }
+  else { c0 = '#fff6c9'; c1 = '#d6a93a'; ring = '#7a5a12'; }
+  ctx.fillStyle = 'rgba(0,0,0,.35)';
+  ctx.beginPath(); ctx.ellipse(x + 2, y + 3.5, r, r * .92, 0, 0, 7); ctx.fill();
+  const g = ctx.createRadialGradient(x - r * .35, y - r * .4, 1, x, y, r);
+  g.addColorStop(0, c0); g.addColorStop(1, c1);
+  ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fill();
+  ctx.strokeStyle = ring; ctx.lineWidth = 1.5; ctx.stroke();
+  ctx.lineWidth = 1; ctx.strokeStyle = p.type === 'b' ? 'rgba(255,255,255,.22)' : 'rgba(0,0,0,.25)';
+  ctx.beginPath(); ctx.arc(x, y, r * .62, 0, 7); ctx.stroke();
+  if (p.type === 's') { ctx.beginPath(); ctx.arc(x, y, r * .3, 0, 7); ctx.stroke(); }
+}
+
+function cast(sx, sy, dx, dy) {
+  let best = 1e9, hit = null;
+  for (const c of pieces) {
+    if (!c.alive || c === striker) continue;
+    const fx = sx - c.x, fy = sy - c.y, Rs = STR_R + c.r;
+    const b = fx * dx + fy * dy, cc = fx * fx + fy * fy - Rs * Rs, disc = b * b - cc;
+    if (disc < 0) continue;
+    const t = -b - Math.sqrt(disc);
+    if (t > 0 && t < best) { best = t; hit = c; }
+  }
+  const tw = [];
+  if (dx > 0) tw.push((R - STR_R - sx) / dx); else if (dx < 0) tw.push((L + STR_R - sx) / dx);
+  if (dy > 0) tw.push((B - STR_R - sy) / dy); else if (dy < 0) tw.push((T + STR_R - sy) / dy);
+  const t = Math.min(...tw);
+  if (t < best) { best = t; hit = null; }
+  return { t: best, hit };
+}
+
+function draw() {
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.drawImage(board, 0, 0, S, S);
+
+  if (phase === 'ready') {
+    ctx.fillStyle = 'rgba(255,255,255,.16)';
+    ctx.fillRect(BX0 - 18, BASE_Y[turn] - 18, BX1 - BX0 + 36, 36);
+  }
+  const list = alive().slice().sort((a, b) => (a.type === 's') - (b.type === 's'));
+  list.forEach(drawPiece);
+
+  if (phase === 'ready' && striker.alive) {
+    if (!strikerValid()) {
+      ctx.strokeStyle = '#ff3b2f'; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.arc(striker.x, striker.y, STR_R + 4, 0, 7); ctx.stroke();
+    }
+    if (aim) {
+      const { dx, dy, len, pw } = pull();
+      if (len > 4) {
+        const ux = dx / len, uy = dy / len;
+        const { t, hit } = cast(striker.x, striker.y, ux, uy);
+        const ex = striker.x + ux * t, ey = striker.y + uy * t;
+        ctx.setLineDash([8, 7]); ctx.lineWidth = 2.5; ctx.strokeStyle = 'rgba(255,255,255,.9)';
+        ctx.beginPath(); ctx.moveTo(striker.x, striker.y); ctx.lineTo(ex, ey); ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.strokeStyle = 'rgba(255,255,255,.9)'; ctx.lineWidth = 1.5;
+        ctx.beginPath(); ctx.arc(ex, ey, STR_R, 0, 7); ctx.stroke();
+        if (hit) {
+          const nx = hit.x - ex, ny = hit.y - ey, nl = Math.hypot(nx, ny) || 1;
+          ctx.strokeStyle = 'rgba(255,230,120,.95)'; ctx.lineWidth = 2.5;
+          ctx.beginPath(); ctx.moveTo(hit.x, hit.y); ctx.lineTo(hit.x + nx / nl * 60, hit.y + ny / nl * 60); ctx.stroke();
+        }
+        // slingshot handle + power ring
+        ctx.strokeStyle = `hsl(${120 - pw * 120},85%,55%)`; ctx.lineWidth = 4;
+        ctx.beginPath(); ctx.moveTo(striker.x, striker.y); ctx.lineTo(striker.x - dx, striker.y - dy); ctx.stroke();
+        ctx.beginPath(); ctx.arc(striker.x, striker.y, STR_R + 7, -Math.PI / 2, -Math.PI / 2 + pw * Math.PI * 2); ctx.stroke();
+        ctx.fillStyle = ctx.strokeStyle;
+        ctx.beginPath(); ctx.arc(striker.x - dx, striker.y - dy, 7, 0, 7); ctx.fill();
+      }
+    }
+  }
+
+  if (phase === 'over') {
+    ctx.fillStyle = 'rgba(10,6,3,.72)'; ctx.fillRect(L, T, R - L, B - T);
+    ctx.textAlign = 'center'; ctx.fillStyle = '#f4ead9';
+    ctx.font = 'bold 46px Georgia,serif'; ctx.fillText(`${NAME[winner]} wins!`, CX, CY - 6);
+    ctx.font = '22px Georgia,serif'; ctx.fillStyle = '#e3a53b';
+    ctx.fillText(`${score(winner)} – ${score(1 - winner)}`, CX, CY + 30);
+    ctx.textAlign = 'start';
+  }
+}
+
+/* ---------- launch (shared by player and computer) ---------- */
+function launch(dx, dy, len, pw) {
+  striker.vx = dx / len * pw * MAXSPEED;
+  striker.vy = dy / len * pw * MAXSPEED;
+  phase = 'moving'; shotTime = 0; shotPots = []; foul = false;
+  sfx.shoot(pw);
+  setMsg(turn === 1 ? 'Computer shot… coins in motion.' : 'Coins in motion…'); updateUI();
+}
+
+/* ---------- computer player (Black, top baseline) ---------- */
+function aiPlan() {
+  const y = BASE_Y[1];
+  const pockets = [[L, T], [R, T], [L, B], [R, B]];
+  const targets = pieces.filter(c => c.alive && (c.type === 'b' || (c.type === 'q' && !pend && queenOwner < 0)));
+  let best = null;
+  for (let x = BX0; x <= BX1; x += 8) {
+    if (overlapsCoin(x, y, STR_R, striker)) continue;
+    for (const c of targets) for (const [px, py] of pockets) {
+      let ux = px - c.x, uy = py - c.y; const d2 = Math.hypot(ux, uy); ux /= d2; uy /= d2;
+      const gx = c.x - ux * (STR_R + c.r), gy = c.y - uy * (STR_R + c.r);
+      if (gx < L + STR_R || gx > R - STR_R || gy < T + STR_R || gy > B - STR_R) continue;
+      let dx = gx - x, dy = gy - y; const d1 = Math.hypot(dx, dy);
+      if (d1 < 1) continue; dx /= d1; dy /= d1;
+      const cut = dx * ux + dy * uy;
+      if (cut < 0.45) continue;
+      const r = cast(x, y, dx, dy);
+      if (r.hit !== c || Math.abs(r.t - d1) > 2.5) continue;
+      let clear = true;
+      for (const o of pieces) {
+        if (!o.alive || o === c || o === striker) continue;
+        const ox = o.x - c.x, oy = o.y - c.y, proj = ox * ux + oy * uy;
+        if (proj < 0 || proj > d2) continue;
+        if (Math.abs(ox * uy - oy * ux) < o.r + c.r - 1) { clear = false; break; }
+      }
+      if (!clear) continue;
+      const sc = cut * 100 - (d1 + d2) * 0.08 + (c.type === 'q' ? 12 : 0) + Math.random() * 4;
+      if (!best || sc > best.sc) {
+        const v = (1.5 * d2 + 120) / (1.36 * cut) + 1.5 * d1;
+        best = { x, dx, dy, sc, pw: v * 1.1 / MAXSPEED };
+      }
+    }
+  }
+  if (!best) { // fallback: hit the nearest own coin (or centre) from a free spot
+    const xs = []; for (let x = BX0; x <= BX1; x += 8) if (!overlapsCoin(x, y, STR_R, striker)) xs.push(x);
+    const x = xs.length ? xs[Math.floor(Math.random() * xs.length)] : CX;
+    const t = targets.sort((a, b) => Math.hypot(a.x - x, a.y - y) - Math.hypot(b.x - x, b.y - y))[0] || { x: CX, y: CY };
+    const d = Math.hypot(t.x - x, t.y - y) || 1;
+    best = { x, dx: (t.x - x) / d, dy: (t.y - y) / d, pw: 0.55 };
+  }
+  const a = (Math.random() - 0.5) * 0.024, ca = Math.cos(a), sa = Math.sin(a);
+  const dx = best.dx * ca - best.dy * sa, dy = best.dx * sa + best.dy * ca;
+  return { x: best.x, dx, dy, pw: Math.max(0.25, Math.min(1, best.pw * (0.95 + Math.random() * 0.1))) };
+}
+
+function aiPlay() {
+  aiBusy = true;
+  const tok = aiToken;
+  setMsg('Computer is thinking…');
+  const plan = aiPlan();
+  setTimeout(() => {
+    if (tok !== aiToken || phase !== 'ready') return;
+    moveStriker(plan.x);
+    const l0 = plan.pw * MAXPULL;
+    aim = { x: striker.x - plan.dx * l0, y: striker.y - plan.dy * l0 };
+    fill.style.width = plan.pw * 100 + '%';
+    setTimeout(() => {
+      if (tok !== aiToken || phase !== 'ready') return;
+      const { dx, dy, len, pw } = pull();
+      aim = null; fill.style.width = '0'; aiBusy = false;
+      launch(dx, dy, len, pw);
+    }, 900);
+  }, 900);
+}
+
+/* ---------- sound effects (Web Audio, no files needed) ---------- */
+let AC = null, muted = false, noiseBuf = null;
+const lastSnd = {};
+function audio() {
+  if (!AC) {
+    try {
+      AC = new (window.AudioContext || window.webkitAudioContext)();
+      noiseBuf = AC.createBuffer(1, AC.sampleRate, AC.sampleRate);
+      const d = noiseBuf.getChannelData(0);
+      for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    } catch (e) { AC = null; }
+  }
+  if (AC && AC.state === 'suspended') AC.resume();
+  return AC;
+}
+function tone(freq, dur, type, vol, to) {
+  if (muted || !AC) return;
+  const t = AC.currentTime, o = AC.createOscillator(), g = AC.createGain();
+  o.type = type; o.frequency.setValueAtTime(freq, t);
+  if (to) o.frequency.exponentialRampToValueAtTime(to, t + dur);
+  g.gain.setValueAtTime(Math.max(vol, 0.001), t);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(g); g.connect(AC.destination);
+  o.start(t); o.stop(t + dur + 0.02);
+}
+function noise(dur, vol, fc) {
+  if (muted || !AC) return;
+  const t = AC.currentTime, s = AC.createBufferSource(), f = AC.createBiquadFilter(), g = AC.createGain();
+  s.buffer = noiseBuf; f.type = 'bandpass'; f.frequency.value = fc; f.Q.value = 1.2;
+  g.gain.setValueAtTime(Math.max(vol, 0.001), t);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  s.connect(f); f.connect(g); g.connect(AC.destination);
+  s.start(t, Math.random() * 0.5, dur + 0.02);
+}
+function ok(k, ms) {
+  const n = performance.now();
+  if (n - (lastSnd[k] || 0) < ms) return false;
+  lastSnd[k] = n; return true;
+}
+const seq = (fs, type, dur, vol, gap) => fs.forEach((f, i) => setTimeout(() => tone(f, dur, type, vol), i * gap));
+const sfx = {
+  hit(v) { if (!ok('hit', 22)) return; const vol = Math.min(0.5, v / 800); noise(0.05, vol, 2400 + Math.random() * 1500); tone(850 + Math.random() * 400, 0.06, 'triangle', vol * 0.6, 480); },
+  wall(v) { if (!ok('wall', 45)) return; const vol = Math.min(0.35, v / 1100); tone(170, 0.1, 'sine', vol, 90); noise(0.04, vol * 0.5, 700); },
+  pocket() { if (!ok('pocket', 80)) return; tone(440, 0.28, 'sine', 0.35, 110); noise(0.14, 0.25, 900); },
+  shoot(pw) { noise(0.09, 0.15 + pw * 0.3, 1800); tone(220 + pw * 200, 0.12, 'triangle', 0.2 + pw * 0.2, 110); },
+  foul() { tone(190, 0.28, 'sawtooth', 0.22, 90); setTimeout(() => tone(140, 0.4, 'sawtooth', 0.22, 70), 200); },
+  good() { seq([660, 880, 1100], 'sine', 0.2, 0.25, 90); },
+  win() { seq([523, 659, 784, 1047], 'triangle', 0.35, 0.3, 140); },
+  lose() { seq([392, 330, 262], 'triangle', 0.4, 0.28, 220); }
+};
+
+/* ---------- main loop ---------- */
+let last = 0;
+function frame(t) {
+  const dt = Math.min((t - last) / 1000 || 0, 1 / 30); last = t;
+  if (phase === 'ready' && turn === 1 && !aiBusy) aiPlay();
+  if (phase === 'moving') {
+    const h = dt / SUB;
+    for (let i = 0; i < SUB; i++) step(h);
+    shotTime += dt;
+    if (allStopped() || shotTime > 20) {
+      alive().forEach(p => { p.vx = p.vy = 0; });
+      resolve();
+    }
+  }
+  draw();
+  requestAnimationFrame(frame);
+}
+
+buildBoard();
+newGame();
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
